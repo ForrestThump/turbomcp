@@ -10,6 +10,7 @@
 //! when a handler awaits a client response via `session.call()`.
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -43,6 +44,65 @@ const MAX_PENDING_REQUESTS: usize = 64;
 /// Trait for types that can read lines.
 pub trait LineReader: AsyncBufRead + Unpin + Send {}
 impl<T: AsyncBufRead + Unpin + Send> LineReader for T {}
+
+/// How many input lines the reader task may buffer ahead of the transport loop.
+const LINE_QUEUE_DEPTH: usize = 64;
+
+/// A cancel-safe source of input lines.
+///
+/// Reading a line with `read_line` is not cancellation-safe. `tokio::select!`
+/// drops a pending read when another branch wins, and `tokio::io::stdin()`
+/// reads on a blocking thread that cannot be cancelled: the bytes such a
+/// dropped read had already taken from the pipe are discarded, so the next
+/// line starts in the middle of a JSON-RPC message and the server answers with
+/// a parse error instead of the response the client asked for.
+///
+/// This reader owns the input and the line buffer. It is the only thing that
+/// reads, and it is never dropped mid-read. The transport loop receives whole
+/// lines over a channel, and receiving from a channel is cancellation-safe.
+struct LineSource {
+    rx: mpsc::Receiver<io::Result<String>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LineSource {
+    /// Start the reader task for `reader`.
+    fn spawn<R>(reader: R) -> Self
+    where
+        R: LineReader + 'static,
+    {
+        let (tx, rx) = mpsc::channel::<io::Result<String>>(LINE_QUEUE_DEPTH);
+        let task = tokio::spawn(async move {
+            let mut reader = reader;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    // End of input.
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if tx.send(Ok(std::mem::take(&mut line))).await.is_err() {
+                            // The transport loop is gone.
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        Self { rx, task }
+    }
+}
+
+impl Drop for LineSource {
+    fn drop(&mut self) {
+        // The reader owns the input, so it must not outlive the transport.
+        self.task.abort();
+    }
+}
 
 /// Trait for types that can write lines.
 pub trait LineWriter: AsyncWrite + Unpin + Send {}
@@ -147,14 +207,17 @@ impl<H: McpHandler> LineTransportRunner<H> {
     /// when handlers use bidirectional communication (sampling, elicitation).
     /// The transport loop remains free to process both incoming messages and
     /// outgoing server-to-client requests concurrently.
+    ///
+    /// The input is read by a dedicated task ([`LineSource`]) so that a
+    /// handler response never cancels a half-read line.
     pub async fn run<R, W, F>(
         &self,
-        mut reader: R,
+        reader: R,
         mut writer: W,
         ctx_factory: F,
     ) -> Result<(), McpError>
     where
-        R: LineReader,
+        R: LineReader + 'static,
         W: LineWriter,
         F: Fn() -> RequestContext,
     {
@@ -184,20 +247,21 @@ impl<H: McpHandler> LineTransportRunner<H> {
         // before any other requests are processed, and prevents duplicate init.
         let mut session_state = SessionState::Uninitialized;
 
-        let mut line = String::new();
+        // The reader task owns the input; the loop only receives whole lines.
+        let mut source = LineSource::spawn(reader);
 
         loop {
             tokio::select! {
                 biased;
 
                 // Incoming from client
-                res = reader.read_line(&mut line) => {
-                    let bytes_read = res.map_err(|e| McpError::internal(format!("Failed to read line: {e}")))?;
-                    if bytes_read == 0 { break; }
+                message = source.rx.recv() => {
+                    // The reader task closes the channel at end of input.
+                    let Some(message) = message else { break; };
+                    let line = message.map_err(|e| McpError::internal(format!("Failed to read line: {e}")))?;
 
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
-                        line.clear();
                         continue;
                     }
 
@@ -210,7 +274,6 @@ impl<H: McpHandler> LineTransportRunner<H> {
                                 "Message exceeds maximum size of {MAX_MESSAGE_SIZE} bytes",
                             )),
                         ).await?;
-                        line.clear();
                         continue;
                     }
 
@@ -219,7 +282,6 @@ impl<H: McpHandler> LineTransportRunner<H> {
                         Ok(v) => v,
                         Err(e) => {
                             self.send_error(&mut writer, None, McpError::parse_error(e.to_string())).await?;
-                            line.clear();
                             continue;
                         }
                     };
@@ -260,7 +322,6 @@ impl<H: McpHandler> LineTransportRunner<H> {
                                             ),
                                         )
                                         .await?;
-                                        line.clear();
                                         continue;
                                     }
 
@@ -378,7 +439,6 @@ impl<H: McpHandler> LineTransportRunner<H> {
                                                     )
                                                     .await?;
                                                 }
-                                                line.clear();
                                                 continue;
                                             }
 
@@ -395,7 +455,6 @@ impl<H: McpHandler> LineTransportRunner<H> {
                                                 )
                                                 .await?;
                                             }
-                                            line.clear();
                                             continue;
                                         }
                                     };
@@ -443,7 +502,6 @@ impl<H: McpHandler> LineTransportRunner<H> {
                             }
                         }
                     }
-                    line.clear();
                 }
 
                 // Completed handler responses ready to write back
