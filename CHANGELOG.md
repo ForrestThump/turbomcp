@@ -7,7 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Line transports no longer drop a half-read JSON-RPC message** — the stdio,
+  TCP and Unix line transports read their input with `read_line` inside a
+  `tokio::select!`. Tokio's `read_line` buffers the partial line inside the
+  future and consumes the bytes from the reader, so when another branch of the
+  `select!` won — a completed handler response, for instance — the pending read
+  was dropped and the half-read message was destroyed with it. The next line
+  then started in the middle of a JSON-RPC message and the server answered with
+  a parse error (`-32700`) instead of the response the client asked for. A
+  dedicated reader task now owns the input and the line buffer; it is the only
+  thing that reads and it is never dropped mid-read, and the transport loop
+  receives whole lines over a channel, which is cancellation-safe. The reader
+  may now buffer up to 64 lines ahead of the transport loop.
+
 ### Changed
+
+- **`LineTransportRunner::run` requires an owned reader** — the bound tightened
+  from `R: LineReader` to `R: LineReader + 'static`, because the reader now
+  moves into the task that owns it. Every in-tree caller satisfies it
+  (`BufReader<Stdin>`, `BufReader<OwnedReadHalf>`, `BufReader<Cursor<…>>`); a
+  downstream caller that passed a borrowed reader (`BufReader<&[u8]>`) has to
+  pass an owned one instead.
 
 - **chrono replaced by jiff** — every timestamp in the workspace now uses
   `jiff` (pinned to `=0.2.35`) instead of `chrono`:

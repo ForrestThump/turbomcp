@@ -50,16 +50,21 @@ const LINE_QUEUE_DEPTH: usize = 64;
 
 /// A cancel-safe source of input lines.
 ///
-/// Reading a line with `read_line` is not cancellation-safe. `tokio::select!`
-/// drops a pending read when another branch wins, and `tokio::io::stdin()`
-/// reads on a blocking thread that cannot be cancelled: the bytes such a
-/// dropped read had already taken from the pipe are discarded, so the next
-/// line starts in the middle of a JSON-RPC message and the server answers with
-/// a parse error instead of the response the client asked for.
+/// Reading a line with `read_line` is not cancellation-safe. Tokio's
+/// `read_line` buffers the partial line inside the future and consumes the
+/// bytes from the reader, so `tokio::select!` dropping a pending read
+/// destroys the half-read message: the next line starts in the middle of a
+/// JSON-RPC message and the server answers with a parse error instead of the
+/// response the client asked for. Every `AsyncBufRead` is affected, so the
+/// TCP and Unix line transports had the same hole as stdio.
 ///
 /// This reader owns the input and the line buffer. It is the only thing that
 /// reads, and it is never dropped mid-read. The transport loop receives whole
 /// lines over a channel, and receiving from a channel is cancellation-safe.
+///
+/// One hazard stays: `tokio::io::stdin()` reads on a blocking thread that
+/// cannot be cancelled, so a stdio server can still wait for that read when
+/// it shuts down.
 struct LineSource {
     rx: mpsc::Receiver<io::Result<String>>,
     task: tokio::task::JoinHandle<()>,
@@ -76,11 +81,12 @@ impl LineSource {
             let mut reader = reader;
             let mut line = String::new();
             loop {
-                line.clear();
                 match reader.read_line(&mut line).await {
                     // End of input.
                     Ok(0) => break,
                     Ok(_) => {
+                        // `read_line` leaves the line in `line`; hand it over and
+                        // start the next one with an empty buffer.
                         if tx.send(Ok(std::mem::take(&mut line))).await.is_err() {
                             // The transport loop is gone.
                             break;

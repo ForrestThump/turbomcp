@@ -1,17 +1,18 @@
-//! A handler response must never swallow a half-read stdin line.
+//! A handler response must never swallow a half-read line.
 //!
-//! `tokio::io::stdin()` reads on a blocking thread that cannot be cancelled.
-//! The transport loop used to read its input with `read_line` inside a
-//! `tokio::select!`, so a handler response that won the `select!` dropped the
-//! pending read. The bytes that read had already taken from the pipe were
-//! discarded with it, the next line started in the middle of a JSON-RPC
-//! message, and the server answered with a parse error (`-32700`) instead of
-//! the response the client asked for.
+//! Tokio's `read_line` buffers the partial line inside the future and consumes
+//! the bytes from the reader. The transport loop used to read its input with
+//! `read_line` inside a `tokio::select!`, so a handler response that won the
+//! `select!` dropped the pending read, and the half-read message was destroyed
+//! with it. The next line then started in the middle of a JSON-RPC message and
+//! the server answered with a parse error (`-32700`) instead of the response
+//! the client asked for. Every `AsyncBufRead` is affected, so the TCP and Unix
+//! line transports had the same hole as stdio.
 //!
 //! The test drives a real server over a real pipe: the parent writes a
-//! request in two parts while a slow tool call is in flight, so the transport
-//! is waiting for the rest of the line exactly when the tool call's response
-//! arrives. The server must still answer the request.
+//! request in two parts while a slow tool call is in flight, and waits for
+//! that tool call's response before it writes the rest of the line. The
+//! server must still answer the request.
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -92,41 +93,29 @@ async fn a_handler_response_does_not_swallow_a_half_read_stdin_line() {
     let ping = json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" });
     let ping_line = format!("{ping}\n");
     let (head, tail) = ping_line.split_at(8);
-    tokio::time::sleep(Duration::from_millis(200)).await;
     stdin.write_all(head.as_bytes()).await.expect("write head");
     stdin.flush().await.expect("flush head");
 
     // The tool call finishes while the transport waits for the rest of the
     // line. Its response must not cancel the read.
-    tokio::time::sleep(SLOW_TOOL).await;
+    let tool_response = read_response(&mut reader).await;
+    assert_eq!(tool_response["id"], 1, "unexpected tool response");
+
     stdin.write_all(tail.as_bytes()).await.expect("write tail");
     stdin.flush().await.expect("flush tail");
 
-    // The server answers the tool call and then the request that was split.
-    let mut responses = Vec::new();
-    while responses.len() < 2 {
-        let Some(response) = read_response_timeout(&mut reader).await else {
-            break;
-        };
-        responses.push(response);
-    }
+    // The server answers the request that was split.
+    let ping_response = read_response(&mut reader).await;
     child.kill().await.expect("kill the server");
     child.wait().await.expect("wait for the server");
 
-    for response in &responses {
+    for response in [&tool_response, &ping_response] {
         assert!(
             response.get("error").is_none(),
             "the server reported an error for a request it received whole: {response}"
         );
     }
-    assert!(
-        responses.iter().any(|response| response["id"] == 1),
-        "no response for the tool call: {responses:?}"
-    );
-    assert!(
-        responses.iter().any(|response| response["id"] == 2),
-        "no response for the request that was written in two parts: {responses:?}"
-    );
+    assert_eq!(ping_response["id"], 2, "unexpected ping response");
 }
 
 /// Write one JSON-RPC message as a line.
@@ -192,44 +181,30 @@ impl turbomcp_core::handler::McpHandler for SlowHandler {
         vec![]
     }
 
-    #[allow(clippy::manual_async_fn)]
-    fn call_tool<'a>(
+    async fn call_tool<'a>(
         &'a self,
         _name: &'a str,
         _args: Value,
         _ctx: &'a turbomcp_core::context::RequestContext,
-    ) -> impl std::future::Future<
-        Output = turbomcp_core::error::McpResult<turbomcp_types::ToolResult>,
-    > + Send
-    + 'a {
-        async move {
-            tokio::time::sleep(SLOW_TOOL).await;
-            Ok(turbomcp_types::ToolResult::text("slow"))
-        }
+    ) -> turbomcp_core::error::McpResult<turbomcp_types::ToolResult> {
+        tokio::time::sleep(SLOW_TOOL).await;
+        Ok(turbomcp_types::ToolResult::text("slow"))
     }
 
-    #[allow(clippy::manual_async_fn)]
-    fn read_resource<'a>(
+    async fn read_resource<'a>(
         &'a self,
         uri: &'a str,
         _ctx: &'a turbomcp_core::context::RequestContext,
-    ) -> impl std::future::Future<
-        Output = turbomcp_core::error::McpResult<turbomcp_types::ResourceResult>,
-    > + Send
-    + 'a {
-        async move { Err(turbomcp_core::error::McpError::resource_not_found(uri)) }
+    ) -> turbomcp_core::error::McpResult<turbomcp_types::ResourceResult> {
+        Err(turbomcp_core::error::McpError::resource_not_found(uri))
     }
 
-    #[allow(clippy::manual_async_fn)]
-    fn get_prompt<'a>(
+    async fn get_prompt<'a>(
         &'a self,
         name: &'a str,
         _args: Option<Value>,
         _ctx: &'a turbomcp_core::context::RequestContext,
-    ) -> impl std::future::Future<
-        Output = turbomcp_core::error::McpResult<turbomcp_types::PromptResult>,
-    > + Send
-    + 'a {
-        async move { Err(turbomcp_core::error::McpError::prompt_not_found(name)) }
+    ) -> turbomcp_core::error::McpResult<turbomcp_types::PromptResult> {
+        Err(turbomcp_core::error::McpError::prompt_not_found(name))
     }
 }
